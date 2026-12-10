@@ -1,711 +1,334 @@
-build_formula = function(response, fixed_terms, random_terms) {
-  form = paste(response, '~', fixed_terms, '+', random_terms)
-  return(as.formula(form))
+full_terms = 'time + group + time:group'
+null_terms = 'group'
+
+model_specs = list(
+  full = c('y_full', full_terms),       # full model on y_full (estimates, power)
+  null = c('y_full', null_terms),       # null model on y_full (power of the LRT)
+  uni = c('y_0', full_terms),           # full model on y_0 (type I error, univariate test)
+  mult = c('y_00', full_terms),         # full model on y_00 (type I error, LRT of beta1 = beta3 = 0)
+  mult_null = c('y_00', null_terms)     # null model on y_00
+)
+with_lrt = names(model_specs)
+without_lrt = c('full', 'uni')
+bayes_models = c('full', 'uni')
+
+run_package = function(pkg, comb, data_ls, sim_v, fit_fun, check, summarise, model_names, bayes) {
+  dir = paste0(fit_dir, comb, '/', pkg, '/')
+  dir.create(dir, showWarnings = FALSE, recursive = TRUE)
+  first = TRUE
+
+  for (i in sim_v){
+    file = sprintf('%sfit_%s.rds', dir, i)
+    if (file.exists(file)) next
+
+    cat(paste0(pkg, '_i: ', i, '\n'))
+
+    data = data_ls[[i]]
+    fits = lapply(model_specs[model_names], function(s) {
+      k = if (s[2] == null_terms) 2 else 4   # number of fixed effects
+      fit_catch(fit_fun(response = s[1], fixed_terms = s[2], data = data),
+                check = function(model) check(model, k),
+                summarise = summarise)
+    })
+
+    # Drop fitted objects to save space; the summaries are kept.
+    #   Frequentist packages: keep the full model and any test model with a problem.
+    #   Bayesian packages: keep a model only if it has a problem and save_unclean_models is TRUE.
+    for (nm in names(fits)) {
+      unclean = any(fits[[nm]]$status, na.rm = TRUE)
+      keep = if (bayes) save_unclean_models && unclean else (nm == 'full' || unclean)
+      if (!keep) fits[[nm]]['model'] = list(NULL)
+    }
+
+    saveRDS(fits, file = file)
+
+    if (first) {
+      cat(sprintf('fitted objects: %.2f MB per replicate\n', file.size(file) / 2^20))
+      first = FALSE
+    }
+  }
 }
 
-get_p_value = function(model, term) {
-  # lme4
-  if (inherits(model, 'glmerMod')) {
-    return(summary(model)$coefficients[term, 'Pr(>|z|)'])
-  }
-  # GLMMadaptive
-  if (inherits(model, 'MixMod')) {
-    return(summary(model)$coef_table[term, 'p-value'])
-  }
-  # glmmTMB
-  if (inherits(model, 'glmmTMB')) {
-    return(summary(model)$coefficients$cond[term, 'Pr(>|z|)'])
-  }
-  # MASS
-  if (inherits(model, 'glmmPQL')) {
-    return(summary(model)$tTable[term, 'p-value'])
-  }
-  # hglm
-  if (inherits(model, 'hglm')) {
-    return(summary(model)$FixCoefMat[term, 'Pr(>|t|)'])
-  }
-  stop('Unknown model class – cannot extract p-value.')
+# ---- Bayesian helpers ---------------------------------------------------
+pick = function(a, v) array(a[, , v], dim = dim(a)[1:2])
+
+stack_draws = function(ls) {
+  array(unlist(ls), dim = c(dim(ls[[1]]), length(ls)),
+        dimnames = list(NULL, NULL, names(ls)))
 }
 
-check_CI = function(model, term) {
-    CI = posterior_interval(model, prob = 0.95)
-    !((CI[term, '2.5%'] < 0) & (CI[term, '97.5%'] > 0))
+# Checks shared by both packages (TRUE = problem)
+make_check = function(get_draws, get_stanfit) {
+  function(model, k) {
+    checks = c(error = inherits(model, 'try-error'), rank_deficient = NA,
+               rhat_fail = NA, divergent = NA, treedepth = NA)
+    if (checks[['error']]) return(checks)
+    a = get_draws(model)
+    sf = get_stanfit(model)
+    checks[['rank_deficient']] = sum(grepl('^beta', dimnames(a)[[3]])) != k
+    rh = apply(a, 3, posterior::rhat)
+    checks[['rhat_fail']] = any(is.na(rh) | rh >= rhat_max)
+    checks[['divergent']] = isTRUE(rstan::get_num_divergent(sf) > 0)        # at least one divergent transition
+    checks[['treedepth']] = isTRUE(rstan::get_num_max_treedepth(sf) > 0)    # at least one iteration hit the maximum tree depth
+    checks
   }
-
-check_convergence = function(model, ...) {
-  if (inherits(model, 'try-error')) return('error')
-
-  # lme4
-  if (inherits(model, 'glmerMod')) {
-    k = list(...)$k
-    if (is.null(k)) stop('For lme4 models, provide k = number of fixed effects.')
-    if (model@optinfo$conv$opt != 0) return('official_fail')
-    if (length(model@optinfo$conv$lme4) > 0 || length(model@beta) != k) return('extra_fail')
-    return('good')
-  }
-
-  # GLMMadaptive
-  if (inherits(model, 'MixMod')) {
-    if (!model$converged) return('official_fail')
-    return('good')
-  }
-
-  # glmmTMB
-  if (inherits(model, 'glmmTMB')) {
-    if (model$fit$convergence != 0) return('official_fail')
-    return('good')
-  }
-
-  # MASS
-  if (inherits(model, 'glmmPQL')) {
-    if (!is.matrix(model$apVar)) return('extra_fail')
-    return('good')
-  }
-
-  # hglm
-  if (inherits(model, 'hglm')) {
-    if (model$Converge != 'converged') return('official_fail')
-    return('good')
-  }
-
-  # brms
-  if (inherits(model, 'brmsfit')){
-    n_term = list(...)$n_term
-    if (is.null(n_term)) stop('For brms models, provide n_term = number of parameters need to be estimated.')
-    Rhat = rhat(model)
-    if (any(abs(Rhat[1:n_term] - 1) >= 0.1)) return('official_fail')
-    return('good')
-  }
-
-  # rstanarm
-  if (inherits(model, 'stanreg')){
-    fixed_names = list(...)$fixed_names
-    if (is.null(fixed_names)) stop("For rstanarm models, provide fixed_names = c('time', 'group', ...).")
-    summ = summary(model)
-    if (any(! fixed_names %in% row.names(summ))) return('error')
-    with_rd_slope = list(...)$with_rd_slope
-    if (is.null(with_rd_slope)) stop("For rstanarm models, provide with_rd_slope = if the model includes random slope.")
-    random_names = c('Sigma[id:(Intercept),(Intercept)]',
-                     if (config$with_rd_slope) c('Sigma[id:time,(Intercept)]', 'Sigma[id:time,time]'))
-    if (any(abs(summ[c(fixed_names, random_names), 'Rhat'] - 1) >= 0.1)) return('official_fail')
-    return('good')
-  }
-
-  stop('Unknown model class – cannot check convergence.')
 }
 
-est_lme4 = function(data, resp_dist, with_rd_slope, nAGQ){
-  if (with_rd_slope & (nAGQ > 1)){
-    cat("lme4 doesn't support multi-dimentional random effects when choosing AGQ as the estimation method.\n")
-    return(NA)
+# Summary shared by both packages
+make_summarise = function(get_draws, get_stanfit) {
+  function(model) {
+    a = get_draws(model)
+    sf = get_stanfit(model)
+    vars = dimnames(a)[[3]]
+    list(est = try_get(as.data.frame(posterior::summarise_draws(
+           posterior::as_draws_array(a), 'mean', 'median', 'sd',
+           ~quantile(.x, probs = c(0.025, 0.975)), 'rhat', 'ess_bulk', 'ess_tail'))),
+         test_draws = if ('beta3' %in% vars) cbind(beta3 = as.vector(a[, , 'beta3'])) else NULL,
+         n_divergent = try_get(rstan::get_num_divergent(sf)),
+         n_max_treedepth = try_get(rstan::get_num_max_treedepth(sf)),
+         bfmi = try_get(rstan::get_bfmi(sf)))
   }
+}
 
-  # Specify random effects
+# ---- Packages ---------------------------------------------------------------
+setup_lme4 = function(resp_dist, with_rd_slope, nAGQ) {
   rd_term = if (with_rd_slope) '(1 + time|id)' else '(1|id)'
-
-  # Specify response distribution
-  if (resp_dist == 'Bernoulli'){
-    fami = binomial
+  fami = switch(resp_dist, Bernoulli = binomial, Poisson = poisson)
+  fit_fun = function(response, fixed_terms, data) {
+    glmer(fml(response, fixed_terms, rd_term), family = fami, data = data, nAGQ = nAGQ)
   }
-  if (resp_dist == 'Poisson'){
-    fami = poisson
+  check = function(model, k) {
+    checks = c(error = inherits(model, 'try-error'),
+               rank_deficient = NA,
+               opt_fail = NA,
+               lme4_fail = NA)
+    if (checks[['error']]) return(checks)
+    checks[['rank_deficient']] = length(model@beta) != k
+    checks[['opt_fail']] = isTRUE(model@optinfo$conv$opt != 0)
+    checks[['lme4_fail']] = length(model@optinfo$conv$lme4) > 0
+    checks
   }
-
-  # Fit full model on full dataset
-  compute_time = system.time({
-    model_full = try(
-      glmer(build_formula('y_full', 'time + group + time:group', rd_term),
-            family = fami, data = data, nAGQ = nAGQ))
-  })[['elapsed']]
-  conv_status = check_convergence(model_full, k = 4)
-
-  if (conv_status %in% c('good', 'extra_fail')){
-
-    # Record beta and theta after fitting full model on full dataset
-    beta0_hat = model_full@beta[1]
-    beta1_hat = model_full@beta[2]
-    beta2_hat = model_full@beta[3]
-    beta3_hat = model_full@beta[4]
-
-    vc = VarCorr(model_full)$id
-    if (with_rd_slope){
-      tau0_hat = attr(vc,'stddev')[['(Intercept)']]
-      tau1_hat = attr(vc,'stddev')[['time']]
-      rho01_hat = attr(vc,'correlation')['(Intercept)', 'time']
-    } else {
-      tau0_hat = attr(vc,'stddev')[['(Intercept)']]
-    }
-    if (conv_status == 'good'){
-      # Calculate empirical power of univariate test (Wald)
-      power_hat_uni = get_p_value(model_full, 'time:group')
-      # Fit null model on full dataset
-      null_model_full = try(
-        glmer(build_formula('y_full', 'time', rd_term),
-              family = fami, data = data, nAGQ = nAGQ))
-
-      if (check_convergence(null_model_full, k = 2) == 'good'){
-        # Calculate empirical power of multivariate test (LRT)
-        ano = anova(null_model_full, model_full)
-        power_hat_mult = ano['model_full', 'Pr(>Chisq)']
-      }
-    }
-
-    # Fit full model on dataset with beta3 = 0
-    model_uni = try(
-      glmer(build_formula('y_0', 'time + group + time:group', rd_term),
-            family = fami, data = data, nAGQ = nAGQ))
-    if (check_convergence(model_uni, k = 4) == 'good'){
-      # Calculate empirical alpha of univariate test (Wald)
-      alpha_hat_uni = get_p_value(model_uni, 'time:group')
-    }
-
-    # Fit full model on dataset with beta2 = beta3 = 0
-    model_mult = try(
-      glmer(build_formula('y_00', 'time + group + time:group', rd_term),
-            family = fami, data = data, nAGQ = nAGQ))
-    if (check_convergence(model_mult, k = 4) == 'good'){
-      # Fit null model on dataset with beta2 = beta3 = 0
-      null_model_mult = try(
-        glmer(build_formula('y_00', 'time', rd_term),
-              family = fami, data = data, nAGQ = nAGQ))
-      if (check_convergence(null_model_mult, k = 2) == 'good'){
-        # Calculate empirical alpha of multivariate test (LRT)
-        ano = anova(null_model_mult, model_mult)
-        alpha_hat_mult = ano['model_mult', 'Pr(>Chisq)']
-      }
-    }
+  summarise = function(model) {
+    ll = try_get(logLik(model))
+    list(coef = try_get(summary(model)$coefficients),
+         logLik = try_get(as.numeric(ll)),
+         df = try_get(attr(ll, 'df')),
+         varcomp = try_get(as.data.frame(VarCorr(model))),
+         is_singular = try_get(isSingular(model)),
+         opt_code = try_get(model@optinfo$conv$opt),
+         opt_message = try_get(model@optinfo$message),
+         n_eval = try_get(model@optinfo$feval),
+         max_grad = try_get(max(abs(model@optinfo$derivs$gradient))),
+         lme4_messages = try_get(model@optinfo$conv$lme4$messages))
   }
-
-  # Save results
-  result_names = c('compute_time', 'conv_status', 'beta0_hat', 'beta1_hat',
-                   'beta2_hat', 'beta3_hat', 'tau0_hat', 'tau1_hat', 'rho01_hat',
-                   'alpha_hat_uni', 'alpha_hat_mult', 'power_hat_uni',
-                   'power_hat_mult')
-  result = mget(result_names, ifnotfound = list(NA), inherits = FALSE)
-  return(result)
+  list(fit_fun = fit_fun, check = check, summarise = summarise, model_names = with_lrt,
+       bayes = FALSE)
 }
 
-est_lme4_LA = pryr::partial(est_lme4, nAGQ = 1)
-est_lme4_AGQ = pryr::partial(est_lme4, nAGQ = 11)
-
-est_GLMMadaptive = function(data, resp_dist, with_rd_slope){
-
-  # Specify random effects
-  rd_term = as.formula(ifelse(with_rd_slope, '~ 1 + time | id', '~ 1 | id'))
-
-  # Specify response distribution
-  if (resp_dist == 'Bernoulli'){
-    fami = binomial()
-  }
-  if (resp_dist == 'Poisson'){
-    fami = poisson()
-  }
-
-  # Fit full model on full dataset
-  compute_time = system.time({
-    model_full = try(mixed_model(fixed = y_full ~ time + group + time:group,
-                                 random = rd_term,
-                                 family = fami,
-                                 data = data
-    ))})[['elapsed']]
-  conv_status = check_convergence(model_full)
-
-  if (conv_status == 'good'){
-
-    # Record beta and theta after fitting full model on full dataset
-    beta0_hat = model_full$coefficients[['(Intercept)']]
-    beta1_hat = model_full$coefficients[['time']]
-    beta2_hat = model_full$coefficients[['group']]
-    beta3_hat = model_full$coefficients[['time:group']]
-    if (with_rd_slope){
-      tau0_hat = model_full$D['(Intercept)', '(Intercept)']^0.5
-      tau0_hat = tau0_hat
-      tau1_hat = model_full$D['time', 'time']^0.5
-      rho01_hat = model_full$D['(Intercept)', 'time']/(tau0_hat*tau1_hat)
-    } else {
-      tau_hat = model_full$D['(Intercept)', '(Intercept)']^0.5
-    }
-
-    # Calculate empirical power of univariate test (Wald)
-    power_hat_uni = get_p_value(model_full, 'time:group')
-
-    # Fit null model on full dataset
-    null_model_full = try(mixed_model(fixed = y_full ~ time,
-                                      random = rd_term,
-                                      family = fami,
-                                      data = data
-    ))
-    if (check_convergence(null_model_full) == 'good') {
-      # Calculate empirical power of multivariate test (LRT)
-      ano = anova(null_model_full, model_full)
-      power_hat_mult = ano$p.value
-    }
-
-    # Fit full model on dataset with beta3 = 0
-    model_uni = try(mixed_model(fixed = y_0 ~ time + group + time:group,
-                                random = rd_term,
-                                family = fami,
-                                data = data
-    ))
-    if (check_convergence(model_uni) == 'good'){
-      # Calculate empirical alpha of univariate test (Wald)
-      alpha_hat_uni = get_p_value(model_uni, 'time:group')
-    }
-
-    # Fit full model on dataset with beta2 = beta3 = 0
-    model_mult = try(mixed_model(fixed = y_00 ~ time + group + time:group,
-                                 random = rd_term,
-                                 family = fami,
-                                 data = data
-    ))
-    if (check_convergence(model_mult) == 'good') {
-      # Fit null model on dataset with beta2 = beta3 = 0
-      null_model_mult = try(mixed_model(fixed = y_00 ~ time,
-                                        random = rd_term,
-                                        family = fami,
-                                        data = data
-      ))
-      if (check_convergence(null_model_mult) == 'good'){
-        # Calculate empirical alpha of multivariate test (LRT)
-        ano = anova(null_model_mult, model_mult)
-        alpha_hat_mult = ano$p.value
-      }
-    }
-  }
-  # Save results
-  result_names = c('compute_time', 'conv_status', 'beta0_hat', 'beta1_hat',
-                   'beta2_hat', 'beta3_hat', 'tau0_hat', 'tau1_hat', 'rho01_hat',
-                   'alpha_hat_uni', 'alpha_hat_mult', 'power_hat_uni',
-                   'power_hat_mult')
-  result = mget(result_names, ifnotfound = list(NA), inherits = FALSE)
-  return(result)
+setup_lme4_LA = function(resp_dist, with_rd_slope, data_ls) {
+  setup_lme4(resp_dist, with_rd_slope, nAGQ = 1)
 }
 
-est_glmmTMB = function(data, resp_dist, with_rd_slope){
+setup_lme4_AGQ = function(resp_dist, with_rd_slope, data_ls) {
+  if (with_rd_slope){
+    cat("lme4 doesn't support multi-dimensional random effects when choosing AGQ as the estimation method.\n")
+    return(NULL)
+  }
+  setup_lme4(resp_dist, with_rd_slope, nAGQ = 11)
+}
 
-  # Specify random effects
+setup_GLMMadaptive = function(resp_dist, with_rd_slope, data_ls) {
+  rd_term = as.formula(ifelse(with_rd_slope, '~ 1 + time | id', '~ 1 | id'),
+                       env = globalenv())
+  fami = switch(resp_dist,
+                Bernoulli = binomial(),
+                Poisson = poisson())
+  fit_fun = function(response, fixed_terms, data) {
+    mixed_model(fixed = fml(response, fixed_terms), random = rd_term,
+                family = fami, data = data)
+  }
+  check = function(model, k) {
+    checks = c(error = inherits(model, 'try-error'), opt_fail = NA)
+    if (checks[['error']]) return(checks)
+    checks[['opt_fail']] = !isTRUE(model$converged)
+    checks
+  }
+  summarise = function(model) {
+    ll = try_get(logLik(model))
+    list(coef = try_get(summary(model)$coef_table),
+         logLik = try_get(as.numeric(ll)),
+         df = try_get(attr(ll, 'df')),
+         D = try_get(model$D),
+         converged = try_get(model$converged),
+         hessian_pd = try_get(all(eigen(model$Hessian, only.values = TRUE)$values > 0)))
+  }
+  list(fit_fun = fit_fun, check = check, summarise = summarise, model_names = with_lrt,
+       bayes = FALSE)
+}
+
+setup_glmmTMB = function(resp_dist, with_rd_slope, data_ls) {
   rd_term = if (with_rd_slope) '(1 + time|id)' else '(1|id)'
-
-  # Specify response distribution
-  if (resp_dist == 'Bernoulli'){
-    fami = binomial
+  fami = switch(resp_dist, Bernoulli = binomial, Poisson = poisson)
+  fit_fun = function(response, fixed_terms, data) {
+    glmmTMB(fml(response, fixed_terms, rd_term), family = fami, data = data)
   }
-  if (resp_dist == 'Poisson'){
-    fami = poisson
+  check = function(model, k) {
+    checks = c(error = inherits(model, 'try-error'), opt_fail = NA)
+    if (checks[['error']]) return(checks)
+    checks[['opt_fail']] = isTRUE(model$fit$convergence != 0)
+    checks
   }
-
-  # Fit full model on full dataset
-  compute_time = system.time({
-    model_full = try(glmmTMB(build_formula('y_full', 'time + group + time:group', rd_term),
-                             family = fami,
-                             data = data
-    ))})[['elapsed']]
-  conv_status = check_convergence(model_full)
-
-  if (conv_status == 'good'){
-
-    # Record beta and theta after fitting full model on full dataset
-    beta0_hat = model_full$fit$par[[1]]
-    beta1_hat = model_full$fit$par[[2]]
-    beta2_hat = model_full$fit$par[[3]]
-    beta3_hat = model_full$fit$par[[4]]
-    summ = summary(model_full)
-    if (with_rd_slope){
-      tau0_hat = as.numeric(attr(summ$varcor$cond$id, 'stddev')['(Intercept)'])
-      tau1_hat = as.numeric(attr(summ$varcor$cond$id, 'stddev')['time'])
-      rho01_hat = attr(summ$varcor$cond$id, 'correlation')['(Intercept)', 'time']
-    } else {
-      tau_hat = as.numeric(attr(summ$varcor$cond$id, 'stddev'))
-    }
-
-    # Calculate empirical power of univariate test (Wald)
-    power_hat_uni = get_p_value(model_full, 'time:group')
-
-    # Fit null model on full dataset
-    null_model_full = try(glmmTMB(build_formula('y_full', 'time', rd_term),
-                                  family = fami,
-                                  data = data
-    ))
-    if (check_convergence(null_model_full) == 'good'){
-      # Calculate empirical power of multivariate test (LRT)
-      ano = anova(null_model_full, model_full)
-      power_hat_mult = ano['model_full', 'Pr(>Chisq)']
-    }
-
-    # Fit full model on dataset with beta3 = 0
-    model_uni = try(glmmTMB(build_formula('y_0', 'time + group + time:group', rd_term),,
-                            family = fami,
-                            data = data
-    ))
-    if (check_convergence(model_uni) == 'good'){
-      # Calculate empirical alpha of univariate test (Wald)
-      alpha_hat_uni = get_p_value(model_uni, 'time:group')
-    }
-
-    # Fit full model on dataset with beta2 = beta3 = 0
-    model_mult = try(glmmTMB(build_formula('y_00', 'time + group + time:group', rd_term),
-                             family = fami,
-                             data = data
-    ))
-    if (check_convergence(model_mult) == 'good'){
-      # Fit null model on dataset with beta2 = beta3 = 0
-      null_model_mult = try(glmmTMB(build_formula('y_00', 'time', rd_term),
-                                    family = fami,
-                                    data = data
-      ))
-      if (check_convergence(null_model_mult) == 'good'){
-        # Calculate empirical alpha of multivariate test (LRT)
-        ano = anova(null_model_mult, model_mult)
-        alpha_hat_mult = ano['model_mult', 'Pr(>Chisq)']
-      }
-    }
+  summarise = function(model) {
+    ll = try_get(logLik(model))
+    s = try_get(summary(model))
+    list(coef = try_get(s$coefficients$cond),
+         logLik = try_get(as.numeric(ll)),
+         df = try_get(attr(ll, 'df')),
+         varcomp = try_get(s$varcor$cond),
+         opt_code = try_get(model$fit$convergence),
+         opt_message = try_get(model$fit$message),
+         n_iter = try_get(model$fit$iterations),
+         max_grad = try_get(max(abs(model$obj$gr(model$fit$par)))),
+         pdHess = try_get(model$sdr$pdHess))
   }
-  # Save results
-  result_names = c('compute_time', 'conv_status', 'beta0_hat', 'beta1_hat',
-                   'beta2_hat', 'beta3_hat', 'tau0_hat', 'tau1_hat', 'rho01_hat',
-                   'alpha_hat_uni', 'alpha_hat_mult', 'power_hat_uni',
-                   'power_hat_mult')
-  result = mget(result_names, ifnotfound = list(NA), inherits = FALSE)
-  return(result)
+  list(fit_fun = fit_fun, check = check, summarise = summarise, model_names = with_lrt,
+       bayes = FALSE)
 }
 
-est_MASS = function(data, resp_dist, with_rd_slope){
-  # Specify random effects
-  rd_term = as.formula(ifelse(with_rd_slope, '~ 1 + time | id', '~ 1 | id'))
-
-  # Specify response distribution
-  if (resp_dist == 'Bernoulli'){
-    fami = binomial
+setup_MASS = function(resp_dist, with_rd_slope, data_ls) {
+  rd_term = as.formula(ifelse(with_rd_slope, '~ 1 + time | id', '~ 1 | id'),
+                       env = globalenv())
+  fami = switch(resp_dist, Bernoulli = binomial, Poisson = poisson)
+  fit_fun = function(response, fixed_terms, data) {
+    glmmPQL(fml(response, fixed_terms), random = rd_term, family = fami,
+            data = data, control = list(returnObject = TRUE))
   }
-  if (resp_dist == 'Poisson'){
-    fami = poisson
+  check = function(model, k) {
+    checks = c(error = inherits(model, 'try-error'))
+    checks
   }
-
-  # Fit full model on full dataset
-  compute_time = system.time({
-    model_full = try(glmmPQL(y_full ~ time + group + time:group,
-                             random = rd_term,
-                             family = fami,
-                             data = data,
-                             control = list(returnObject = T)
-    ))})[['elapsed']]
-  conv_status = check_convergence(model_full)
-
-  if (conv_status %in% c('good', 'extra_fail')) {
-
-    # Record beta and theta after fitting full model on full dataset
-    beta0_hat = model_full$coefficients$fixed[['(Intercept)']]
-    beta1_hat = model_full$coefficients$fixed[['time']]
-    beta2_hat = model_full$coefficients$fixed[['group']]
-    beta3_hat = model_full$coefficients$fixed[['time:group']]
-    temp = VarCorr(model_full)
-    if (with_rd_slope){
-      tau0_hat = as.numeric(temp['(Intercept)', 'StdDev'])
-      tau1_hat = as.numeric(temp['time', 'StdDev'])
-      rho01_hat = as.numeric(temp['time', 'Corr'])
-    } else {
-      tau_hat = as.numeric(temp['(Intercept)', 'StdDev'])
-    }
-
-    if (conv_status == 'good'){
-      # Calculate empirical power of univariate test (Wald)
-      power_hat_uni = get_p_value(model_full, 'time:group')
-    }
-
-    # Fit full model on dataset with beta3 = 0
-      model_uni = try(glmmPQL(y_0 ~ time + group + time:group,
-                              random = rd_term,
-                              family = fami,
-                              data = data,
-                              control = list(returnObject = T)
-      ))
-      if (check_convergence(model_uni) == 'good'){
-        # Calculate empirical alpha of univariate test (Wald)
-        alpha_hat_uni = get_p_value(model_uni, 'time:group')
-      }
+  summarise = function(model) {
+    list(coef = try_get(summary(model)$tTable),
+         varcomp = try_get(VarCorr(model)),
+         apVar_ok = try_get(is.matrix(model$apVar)),
+         n_iter = try_get(model$numIter))
   }
-  # Save results
-  result_names = c('compute_time', 'conv_status', 'beta0_hat', 'beta1_hat',
-                   'beta2_hat', 'beta3_hat', 'tau0_hat', 'tau1_hat', 'rho01_hat',
-                   'alpha_hat_uni', 'alpha_hat_mult', 'power_hat_uni',
-                   'power_hat_mult')
-  result = mget(result_names, ifnotfound = list(NA), inherits = FALSE)
-  return(result)
+  list(fit_fun = fit_fun, check = check, summarise = summarise, model_names = without_lrt,
+       bayes = FALSE)
 }
 
-est_hglm = function(data, resp_dist, with_rd_slope){
-
-  # Specify random effects
+setup_hglm = function(resp_dist, with_rd_slope, data_ls) {
   rd_term = if (with_rd_slope) '(1 + time | id)' else '(1 | id)'
-
-  # Specify response distribution
-  if (resp_dist == 'Bernoulli'){
-    fami = binomial(link = 'logit')
+  fami = switch(resp_dist,
+                Bernoulli = binomial(link = 'logit'),
+                Poisson = poisson(link = 'log'))
+  fit_fun = function(response, fixed_terms, data){
+    hglm2(meanmodel = fml(response, fixed_terms, rd_term), family = fami,
+          rand.family = gaussian(link = identity), data = data)
   }
-  if (resp_dist == 'Poisson'){
-    fami = poisson(link = 'log')
+  check = function(model, k) {
+    checks = c(error = inherits(model, 'try-error'), opt_fail = NA)
+    if (checks[['error']]) return(checks)
+    checks[['opt_fail']] = !identical(model$Converge, 'converged')
+    checks
   }
-
-  # Fit full model on full dataset
-  compute_time = system.time({
-    model_full = try(
-      hglm2(meanmodel = build_formula('y_full', 'time + group + time:group', rd_term),
-            family = fami,
-            rand.family = gaussian(link = identity),
-            data = data)
-    )})[['elapsed']]
-  conv_status = check_convergence(model_full)
-
-  if (conv_status == 'good'){
-
-    # Record beta and theta after fitting full model on full dataset
-    beta0_hat = model_full$fixef[['(Intercept)']]
-    beta1_hat = model_full$fixef[['time']]
-    beta2_hat = model_full$fixef[['group']]
-    beta3_hat = model_full$fixef[['time:group']]
-    if (with_rd_slope){
-      tau0_hat = model_full$varRanef[1]^0.5
-      tau1_hat = model_full$varRanef[2]^0.5
-      rho01_hat = 0
-    } else {
-      tau_hat = model_full$varRanef^0.5
-    }
-
-    # Calculate empirical power of univariate test (Wald)
-    power_hat_uni = get_p_value(model_full, 'time:group')
-
-    # Fit full model on dataset with beta3 = 0
-    model_uni = try(
-      hglm2(meanmodel = build_formula('y_0', 'time + group + time:group', rd_term),
-            family = fami,
-            rand.family = gaussian(link = identity),
-            data = data
-        )
-    )
-    if (check_convergence(model_uni, warning_list) == 'good'){
-      # Calculate empirical alpha of univariate test (Wald)
-      alpha_hat_uni = get_p_value(model_uni, 'time:group')
-    }
+  summarise = function(model) {
+    list(coef = try_get(summary(model)$FixCoefMat),
+         varRanef = try_get(model$varRanef),
+         varFix = try_get(model$varFix),
+         converge = try_get(model$Converge),
+         n_iter = try_get(model$iter))
   }
-  # Save results
-  result_names = c('compute_time', 'conv_status', 'beta0_hat', 'beta1_hat',
-                   'beta2_hat', 'beta3_hat', 'tau0_hat', 'tau1_hat', 'rho01_hat',
-                   'alpha_hat_uni', 'alpha_hat_mult', 'power_hat_uni',
-                   'power_hat_mult')
-  result = mget(result_names, ifnotfound = list(NA), inherits = FALSE)
-  return(result)
+  list(fit_fun = fit_fun, check = check, summarise = summarise, model_names = without_lrt,
+       bayes = FALSE)
 }
 
-est_brms = function(data, resp_dist, with_rd_slope, n_cores = 4, n_threads = 6){
-
-  # Specify random effects
-  rd_term = if (with_rd_slope) '(1 + time | id)' else '(1|id)'
-
-  # Specify response distribution
-  if (resp_dist == 'Bernoulli'){
-    fami = bernoulli(link = 'logit')
-  }
-  if (resp_dist == 'Poisson'){
-    fami = poisson(link = 'log')
-  }
-
-  # Fit full model on full dataset
-  compute_time = system.time({
-    model_full = try(brm(build_formula('y_full', 'time + group + time:group', rd_term),
-                         family = fami,
-                         data = data,
-                         threads = threading(n_threads),
-                         cores = n_cores,
-                         seed = 123
-    ))})[['elapsed']]
-
-  conv_status = check_convergence(model_full, n_term = 5)
-
-  if (conv_status == 'good'){
-
-    # Record betas and tau after fitting full model on full dataset
-    summ = summary(model_full)
-    beta0_hat = summ$fixed['Intercept', 'Estimate']
-    beta1_hat = summ$fixed['time', 'Estimate']
-    beta2_hat = summ$fixed['group', 'Estimate']
-    beta3_hat = summ$fixed['time:group', 'Estimate']
-    if (with_rd_slope){
-      tau0_hat = summ$random$id['sd(Intercept)', 'Estimate']
-      tau1_hat = summ$random$id['sd(time)', 'Estimate']
-      rho01_hat = summ$random$id['cor(Intercept,time)', 'Estimate']
-    } else {
-      tau_hat = summ$random$id['sd(Intercept)', 'Estimate']
-    }
-    # Calculate empirical power of univariate test (CI)
-    power_hat_uni = check_CI(model_full, 'b_time:group')
-
-    # Fit null model on full dataset
-    null_model_full = try(brm(build_formula('y_full', 'time', rd_term),
-                              family = fami,
-                              data = data,
-                              threads = threading(n_threads),
-                              cores = n_cores,
-                              seed = 123
-    ))
-    if (check_convergence(null_model_full, n_term = 3) == 'good'){
-
-      # Calculate empirical power of multivariate test (LOOIC)
-      null_loo = loo(null_model_full)
-      alt_loo = loo(model_full)
-      power_hat_mult = null_loo$estimates['looic', 'Estimate'] > alt_loo$estimates['looic', 'Estimate']
-    }
-    rm(model_full, null_model_full)
-
-    # Fit full model on dataset with beta3 = 0
-    model_uni = try(brm(build_formula('y_0', 'time + group + time:group', rd_term),
-                        family = fami,
-                        data = data,
-                        threads = threading(n_threads),
-                        cores = n_cores,
-                        seed = 123
-    ))
-    if (check_convergence(model_uni, n_term = 5) == 'good'){
-
-      # Calculate empirical alpha of univariate test (CI)
-      alpha_hat_uni = check_CI(model_uni, 'b_time:group')
-    }
-    rm(model_uni)
-
-    # Fit full model on dataset with beta2 = beta3 = 0
-    model_mult = try(brm(build_formula('y_00', 'time + group + time:group', rd_term),
-                         family = fami,
-                         data = data,
-                         threads = threading(n_threads),
-                         cores = n_cores,
-                         seed = 123
-    ))
-    if (check_convergence(model_mult, n_term = 5) == 'good'){
-
-      # Fit null model on dataset with beta2 = beta3 = 0
-      null_model_mult = try(brm(build_formula('y_00', 'time', rd_term),
-                                family = fami,
-                                data = data,
-                                threads = threading(n_threads),
-                                cores = n_cores,
-                                seed = 123
-      ))
-      if (check_convergence(null_model_mult, n_term = 3) == 'good') {
-
-        # Calculate empirical alpha of multivariate test (LOOIC)
-        null_loo = loo(null_model_mult)
-        alt_loo = loo(model_mult)
-        alpha_hat_mult = null_loo$estimates['looic', 'Estimate'] > alt_loo$estimates['looic', 'Estimate']
-      }
-      rm(null_model_mult)
-    }
-    rm(model_mult)
-  }
-  # Save results
-  result_names = c('compute_time', 'conv_status', 'beta0_hat', 'beta1_hat',
-                   'beta2_hat', 'beta3_hat', 'tau0_hat', 'tau1_hat', 'rho01_hat',
-                   'alpha_hat_uni', 'alpha_hat_mult', 'power_hat_uni',
-                   'power_hat_mult')
-  result = mget(result_names, ifnotfound = list(NA), inherits = FALSE)
-  return(result)
-}
-
-est_rstanarm = function(data, resp_dist, with_rd_slope, n_cores = 4){
-
-  # Specify random effects
+setup_brms = function(resp_dist, with_rd_slope, data_ls) {
   rd_term = if (with_rd_slope) '(1 + time | id)' else '(1 | id)'
+  fami = switch(resp_dist,
+                Bernoulli = bernoulli(link = 'logit'),
+                Poisson = poisson(link = 'log'))
 
-  # Specify response distribution
-  if (resp_dist == 'Bernoulli'){
-    fami = binomial(link = 'logit')
+  # Copy the chosen response into a common column 'y'
+  with_y = function(d, resp) {
+    d$y = d[[resp]]
+    d
   }
-  if (resp_dist == 'Poisson'){
-    fami = poisson(link = 'log')
+
+  # Compile the Stan model once
+  # The compile time is measured separately in 03_MeasureCompileTime.R.
+  make_template = function(fixed_terms, max_tries = 10) {
+    for (k in seq_len(min(max_tries, length(data_ls)))) {
+      tmpl = try(brm(fml('y', fixed_terms, rd_term),
+                     family = fami,
+                     data = with_y(data_ls[[k]], 'y_full'),
+                     threads = if (n_threads > 1) threading(n_threads) else NULL,
+                     cores = n_cores,
+                     seed = 123))
+      if (!inherits(tmpl, 'try-error')) return(tmpl)
+    }
+    stop('Could not compile template for: ', fixed_terms)
+  }
+  tmpl = make_template(full_terms)
+
+  # Refit the compiled template on new data
+  fit_fun = function(response, fixed_terms, data) {
+    update(tmpl, newdata = with_y(data, response), recompile = NULL,
+           cores = n_cores, seed = 123)
   }
 
-  # Fit full model on full dataset
-  compute_time = system.time({
-    model_full = try(stan_glmer(build_formula('y_full', 'time + group + time:group', rd_term),
-                                family = fami,
-                                data = data,
-                                cores = n_cores,
-                                seed = 123
-    ))})[['elapsed']]
-
-  conv_status = check_convergence(model_full, fixed_names = c('time', 'group', 'time:group'), with_rd_slope = with_rd_slope)
-
-  if (conv_status == 'good'){
-
-    # Record betas and tau after fitting full model on full dataset
-    beta0_hat = model_full$coefficients[['(Intercept)']]
-    beta1_hat = model_full$coefficients[['time']]
-    beta2_hat = model_full$coefficients[['group']]
-    beta3_hat = model_full$coefficients[['time:group']]
-    if (with_rd_slope){
-      tau0_hat = attr(VarCorr(model_full)$id,'stddev')[['(Intercept)']]
-      tau1_hat = attr(VarCorr(model_full)$id,'stddev')[['time']]
-      rho01_hat = attr(VarCorr(model_full)$id,'correlation')['(Intercept)', 'time']
-    } else {
-      tau_hat = as.numeric(attr(VarCorr(model_full)$id,'stddev'))
-    }
-    # Calculate empirical power of univariate test (CI)
-    power_hat_uni = check_CI(model_full, 'time:group')
-
-    # Fit null model on full dataset
-    null_model_full = try(stan_glmer(build_formula('y_full', 'time', rd_term),
-                                     family = fami,
-                                     data = data,
-                                     cores = n_cores,
-                                     seed = 123
-    ))
-    if (check_convergence(null_model_full, fixed_names = c('time'), with_rd_slope = with_rd_slope) == 'good'){
-      # Calculate empirical power of multivariate test (LOOIC)
-      null_loo = loo(null_model_full)
-      alt_loo = loo(model_full)
-      power_hat_mult = null_loo$estimates['looic', 'Estimate'] > alt_loo$estimates['looic', 'Estimate']
-    }
-    rm(model_full, null_model_full)
-
-    # Fit full model on dataset with beta3 = 0
-    model_uni = try(stan_glmer(build_formula('y_0', 'time + group + time:group', rd_term),
-                               family = fami,
-                               data = data,
-                               cores = n_cores,
-                               seed = 123
-    ))
-    if (check_convergence(model_uni, fixed_names = c('time', 'group', 'time:group'), with_rd_slope = with_rd_slope) == 'good') {
-      # Calculate empirical alpha of univariate test (CI)
-      alpha_hat_uni = check_CI(model_uni, 'time:group')
-    }
-    rm(model_uni)
-    # Fit full model on dataset with beta2 = beta3 = 0
-    model_mult = try(stan_glmer(build_formula('y_00', 'time + group + time:group', rd_term),
-                                family = fami,
-                                data = data,
-                                cores = n_cores,
-                                seed = 123
-    ))
-    if (check_convergence(model_mult, fixed_names = c('time', 'group', 'time:group'), with_rd_slope = with_rd_slope) == 'good'){
-      # Fit null model on dataset with beta2 = beta3 = 0
-      null_model_mult = try(stan_glmer(build_formula('y_00', 'time', rd_term),
-                                       family = fami,
-                                       data = data,
-                                       cores = n_cores,
-                                       seed = 123
-      ))
-      if (check_convergence(null_model_mult, fixed_names = c('time'), with_rd_slope = with_rd_slope) == 'good'){
-        # Calculate empirical alpha of multivariate test (LRT)
-        null_loo = loo(null_model_mult)
-        alt_loo = loo(model_mult)
-        alpha_hat_mult = null_loo$estimates['looic', 'Estimate'] > alt_loo$estimates['looic', 'Estimate']
-      }
-    }
-    rm(model_mult, null_model_mult)
+  get_draws = function(model) {
+    a = unclass(posterior::as_draws_array(model))
+    map = c(beta0 = 'b_Intercept', beta1 = 'b_time', beta2 = 'b_group',
+            beta3 = 'b_time:group', tau0 = 'sd_id__Intercept', tau1 = 'sd_id__time',
+            rho01 = 'cor_id__Intercept__time')
+    map = map[map %in% dimnames(a)[[3]]]
+    stack_draws(lapply(map, function(v) pick(a, v)))
   }
-  # Save results
-  result_names = c('compute_time', 'conv_status', 'beta0_hat', 'beta1_hat',
-                   'beta2_hat', 'beta3_hat', 'tau0_hat', 'tau1_hat', 'rho01_hat',
-                   'alpha_hat_uni', 'alpha_hat_mult', 'power_hat_uni',
-                   'power_hat_mult')
-  result = mget(result_names, ifnotfound = list(NA), inherits = FALSE)
-  return(result)
+  get_stanfit = function(model) model$fit
+
+  list(fit_fun = fit_fun,
+       check = make_check(get_draws, get_stanfit),
+       summarise = make_summarise(get_draws, get_stanfit),
+       model_names = bayes_models, bayes = TRUE)
 }
+
+setup_rstanarm = function(resp_dist, with_rd_slope, data_ls) {
+  rd_term = if (with_rd_slope) '(1 + time | id)' else '(1 | id)'
+  fami = switch(resp_dist,
+                Bernoulli = binomial(link = 'logit'),
+                Poisson = poisson(link = 'log'))
+
+  fit_fun = function(response, fixed_terms, data) {
+    stan_glmer(fml(response, fixed_terms, rd_term), family = fami, data = data,
+               cores = n_cores, seed = 123)
+  }
+
+  # Convert the covariance matrix to SDs and the correlation
+  get_draws = function(model) {
+    a = as.array(model)
+    vars = dimnames(a)[[3]]
+    fixed = c(beta0 = '(Intercept)', beta1 = 'time', beta2 = 'group', beta3 = 'time:group')
+    out = lapply(fixed[fixed %in% vars], function(v) pick(a, v))
+    s00 = 'Sigma[id:(Intercept),(Intercept)]'
+    s11 = 'Sigma[id:time,time]'
+    s10 = 'Sigma[id:time,(Intercept)]'
+    if (s00 %in% vars) out$tau0 = sqrt(pick(a, s00))
+    if (all(c(s00, s11, s10) %in% vars)) {
+      out$tau1 = sqrt(pick(a, s11))
+      out$rho01 = pick(a, s10) / (out$tau0 * out$tau1)
+    }
+    stack_draws(out)
+  }
+  get_stanfit = function(model) model$stanfit
+
+  list(fit_fun = fit_fun,
+       check = make_check(get_draws, get_stanfit),
+       summarise = make_summarise(get_draws, get_stanfit),
+       model_names = bayes_models, bayes = TRUE)
+}
+
+setups = list(lme4_LA = setup_lme4_LA, lme4_AGQ = setup_lme4_AGQ,
+              GLMMadaptive = setup_GLMMadaptive, glmmTMB = setup_glmmTMB,
+              MASS = setup_MASS, hglm = setup_hglm,
+              brms = setup_brms, rstanarm = setup_rstanarm)

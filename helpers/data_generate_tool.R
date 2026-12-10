@@ -1,3 +1,7 @@
+beta_v = c(-1.0, 0.3, 1.0, 1.0)
+beta_0_v = c(-1.0, 0.3, 1.0, 0)
+beta_00_v = c(-1.0, 0, 1.0, 0)
+
 gen_random_effects = function(with_rd_slope, n, subject_id){
   if (!with_rd_slope) {
     # Random intercepts for each subject
@@ -37,22 +41,13 @@ gen_response = function(z, num_obs, resp_dist){
     y_full = rpois(num_obs, lambda = mu_full)
     y_0 = rpois(num_obs, lambda = mu_0)
     y_00 = rpois(num_obs, lambda = mu_00)
-} else {
-    warning('The given response distribution is not supported.')
+  } else {
+    stop('The given response distribution is not supported.')
   }
-
   return(list('y_full' = y_full, 'y_0' = y_0, 'y_00' = y_00))
 }
 
-gen_unbalanced_data = function(n, M, resp_dist, with_rd_slope){
-
-  num_sim = 1000
-
-  # Fixed effects
-  beta_v = c(0.1, 0.3, -0.2, 0.1)
-  beta_0_v = c(0.1, 0.3, -0.2, 0)
-  beta_00_v = c(0.1, 0.3, 0, 0)
-
+gen_unbalanced_data = function(n, M, num_sim, resp_dist, with_rd_slope){
   # Possible set of time points
   possi_time_set = (0:(M-1))/(M-1)
 
@@ -106,8 +101,7 @@ gen_unbalanced_data = function(n, M, resp_dist, with_rd_slope){
     )
     simulate_data_ls[[i]] = simulate_data
   }
-  comb = paste0('n', n, '_M', M, '_', resp_dist,
-                ifelse(with_rd_slope, '_rdis', '_rdi'))
-  save(simulate_data_ls, file = sprintf('data/%s.RData', comb))
+  comb = comb_name(n, M, resp_dist, with_rd_slope)
+  save(simulate_data_ls, file = paste0(data_dir, comb, '.RData'))
   cat(sprintf('%s.RData done.\n', comb))
 }

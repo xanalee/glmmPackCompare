@@ -5,54 +5,52 @@ library(MASS)
 library(hglm)
 library(brms)
 library(rstanarm)
-library(loo)
+library(posterior)
 library(jsonlite)
 
+source('helpers/common_tool.R')
 source('helpers/estimation_tool.R')
 
-# Read config file
-c = 15
-config = fromJSON(sprintf('config/config_%s.json', c))
-comb = sprintf('n%s_M%s_%s_%s', config$n, config$M, config$re_dist,
-               ifelse(config$with_rd_slope, 'rdis', 'rdi'))
+# Settings for the Bayesian packages
+n_cores = 4
+n_threads = 1
+rhat_max = 1.01
+chunk_size = 100
+save_unclean_models = FALSE   # TRUE keeps the fitted objects of flagged Bayesian fits
 
-# Load datasets
-load(sprintf('data/%s.RData', comb))
-n_sim = 10
+# Scenario to run (1-24)
+config_id = 1
+# Chunk of replicates to fit: NULL fits all n_sim replicates; a number k (1-10)
+# fits only replicates (k - 1) * chunk_size + 1 to k * chunk_size,
+# e.g. chunk = 3 fits replicates 201-300.
+chunk = NULL
 
-# Create/Load results
-res_path = sprintf('results/%s.RData', comb)
-pack_v = c('lme4_LA', 'lme4_AGQ', 'GLMMadaptive', 'glmmTMB', 'MASS', 'hglm',
-           if (! config$with_rd_slope) 'brms', 'rstanarm')
-result_v = c('conv_status', 'compute_time', 'beta0_hat', 'beta1_hat',
-             'beta2_hat', 'beta3_hat', 'tau0_hat',
-             if (config$with_rd_slope) c('tau1_hat', 'rho01_hat'),
-             'alpha_hat_uni', 'alpha_hat_mult', 'power_hat_uni', 'power_hat_mult')
-if (!file.exists(res_path)) {
-  for (result in result_v){
-    NA_df = data.frame(matrix(NA, nrow = n_sim, ncol = length(pack_v)))
-    colnames(NA_df) = pack_v
-    assign(sprintf('%s_df', result), NA_df)
-  }
-  save(list = paste0(result_v, '_df'), file = res_path)
+if (is.null(chunk)) {
+  sim_v = 1:n_sim
+} else {
+  sim_v = ((chunk - 1) * chunk_size + 1):min(chunk * chunk_size, n_sim)
 }
 
-load(res_path)
+# Load config
+config = read_config(config_id)
+comb = comb_from_config(config)
+cat(paste0(comb, ' | replicates ', min(sim_v), '-', max(sim_v), '\n'))
+
+# Load data
+load(paste0(data_dir, comb, '.RData'))  # simulate_data_ls
+
+# Record package versions
+dir.create(paste0(fit_dir, comb), showWarnings = FALSE, recursive = TRUE)
+if (is.null(chunk) || chunk == 1) {
+  writeLines(capture.output(sessionInfo()), paste0(fit_dir, comb, '/sessionInfo.txt'))
+}
 
 # Estimate
-for (pack in pack_v){
-  for (i in 1:n_sim){
-    cat(sprintf('Fitting GLMM on dataset %s by %s...\n', i, pack))
-    pack_result = match.fun(sprintf("est_%s", pack))(
-      data = simulate_data_ls[[i]], resp_dist = config$re_dist, with_rd_slope = config$with_rd_slope)
-    for (result in result_v){
-      result_df = get(sprintf('%s_df', result))
-      result_df[i, pack] = ifelse(is.list(pack_result), pack_result[[result]], NA)
-      assign(sprintf('%s_df', result), result_df)
-    }
-    if (i %% 10 == 0){
-      save(list = paste0(result_v, '_df'), file = res_path)
-    }
-  }
+for (pkg in packages){   # packages: set in helpers/common_tool.R
+  s = setups[[pkg]](resp_dist = config$re_dist, with_rd_slope = config$with_rd_slope,
+                    data_ls = simulate_data_ls)
+  if (is.null(s)) next   # lme4_AGQ with random slopes
+  run_package(pkg = pkg, comb = comb, data_ls = simulate_data_ls, sim_v = sim_v,
+              fit_fun = s$fit_fun, check = s$check, summarise = s$summarise,
+              model_names = s$model_names, bayes = s$bayes)
 }
-
