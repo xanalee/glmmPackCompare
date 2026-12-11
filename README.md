@@ -4,7 +4,7 @@ This repository contains R scripts for the paper "A Comparison of `R` Packages f
 The paper is currently under review.
 
 ## Environmental requirements
-`R` (>=4.0) with the following packages: `lme4`, `GLMMadaptive`, `glmmTMB`, `MASS`, `hglm`, `brms`, `rstanarm`, `rstan`, `posterior`, `jsonlite`, `callr`.
+The file `renv.lock` records the versions of `R` and of all packages used in the simulations.
 
 ## Structure
 
